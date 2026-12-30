@@ -5,7 +5,7 @@ import ServiceManagement
 import AVFoundation
 import CoreAudio
 
-enum ViewMode: String, CaseIterable { case console = "Console", classic = "Classic", routing = "Routing", stream = "Stream", board = "Soundboard", fx = "FX", decks = "Decks", record = "Record", health = "Health" }
+enum ViewMode: String, CaseIterable { case desk = "Desk", console = "Console", classic = "Classic", routing = "Routing", stream = "Stream", board = "Soundboard", fx = "FX", decks = "Decks", record = "Record", health = "Health" }
 
 enum CaptureStatus: Equatable {
     case waiting            // nothing playing yet
@@ -76,8 +76,12 @@ final class AppState: ObservableObject {
     @Published var padBank = 0       // which set of 16 pads the Soundboard page shows (4 banks, 64 pads in all)
     @Published var pads: [SoundPad] = (0..<64).map { _ in SoundPad() } { didSet { if let d = try? JSONEncoder().encode(pads) { ud.set(d, forKey: "pads") } } }
     @Published var hotkeys: [String: HotkeyBinding] = [:] { didSet { if let d = try? JSONEncoder().encode(hotkeys) { ud.set(d, forKey: "hotkeys") }; HotkeyCenter.shared.set(hotkeys) } }
-    @Published var pttMode = false { didSet { ud.set(pttMode, forKey: "pttMode"); setMicsMuted(pttMode) } }
+    @Published var pttMode = false { didSet { ud.set(pttMode, forKey: "pttMode"); talking = false; setMicsMuted(pttMode) } }
     @Published var toneOn = false
+    /// True while the push-to-talk button or key is held.
+    @Published private(set) var talking = false
+    /// A call app waiting for "yes, send it to the meeting anyway".
+    @Published var echoAsk: Strip?
     let obs = OBSLink()
     /// True when this launch is in Safe Mode: effects bypassed, hotkeys / MIDI / OBS auto-connect / extra outputs off, nothing saved.
     static let safeLaunch: Bool = {
@@ -403,6 +407,9 @@ final class AppState: ObservableObject {
         engine.padAppsTarget = duckApps ? 0.3 : 1
         engine.updateDucking()
         engine.masterMeter.decay()
+        engine.streamMeter.decay()
+        engine.meetingMeter.decay()
+        engine.recMeter.decay()
         for s in engine.strips.values { s.meter.decay() }
     }
 
@@ -444,6 +451,7 @@ final class AppState: ObservableObject {
         }
         strips = engine.strips.values.filter { $0.kind != .deck && !$0.id.hasPrefix("soundboard.") }.sorted { ($0.kind == .input ? 0 : 1, $0.name.lowercased()) < ($1.kind == .input ? 0 : 1, $1.name.lowercased()) }
         for s in strips where s.s == StripSettings() { if let saved = savedStrips[s.id] { s.s = saved } }
+        for s in strips where !before.contains(s.id) && s.kind == .input && pttMode && !talking { s.s.mute = true }   // a new mic starts closed
     }
 
     func refreshDevices() {
@@ -519,7 +527,7 @@ final class AppState: ObservableObject {
         switch action {
         case "mic.mute": if pressed { setMicsMuted(!(micStrips.first?.s.mute ?? false)) }
         case "stream.mute": if pressed { master.streamMute.toggle() }
-        case "ptt": if pttMode { setMicsMuted(!pressed) }
+        case "ptt": talk(pressed)
         case "pads.stop": if pressed { soundboard.stopAll() }
         case "duck.toggle": if pressed { master.micDuckOn.toggle() }
         default:
@@ -527,6 +535,26 @@ final class AppState: ObservableObject {
             if action.hasPrefix("pad:"), pressed, let i = pads.firstIndex(where: { "pad:\($0.id)" == action }) { triggerPad(i) }
         }
     }
+    // MARK: push-to-talk and routing
+    func talk(_ down: Bool) {
+        guard pttMode, down != talking else { return }
+        talking = down
+        setMicsMuted(!down)
+    }
+    /// Scenes, A/B and undo restore mute switches; in push-to-talk mode that must not leave a mic open.
+    private func closeTalkMics() { if pttMode && !talking { setMicsMuted(true) } }
+
+    /// Switches one channel's send. Asks first if it would echo a caller back to themselves.
+    func requestRoute(_ strip: Strip, to dest: DeskDest, on: Bool) {
+        guard strip.s[keyPath: dest.switchPath] != on else { return }
+        if wouldEcho(channelID: strip.id, to: dest, on: on) { echoAsk = strip; return }
+        setRoute(strip, to: dest, on: on)
+    }
+    func setRoute(_ strip: Strip, to dest: DeskDest, on: Bool) {
+        pushUndo()
+        strip.s[keyPath: dest.switchPath] = on
+    }
+
     func setTestTone(_ on: Bool) {
         toneOn = on; engine.setTestTone(on)
         if on { DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in if self?.toneOn == true { self?.setTestTone(false) } } }
@@ -580,13 +608,15 @@ final class AppState: ObservableObject {
         for s in allStrips { if let v = snap.0[s.id] { s.s = v } }
         var m = snap.1; m.outputUID = master.outputUID
         master = m
+        closeTalkMics()
         abCurrent = i
     }
-    func pushUndo() { undoStack.append(snapshot()); if undoStack.count > 50 { undoStack.removeFirst() } }
+    func pushUndo() { objectWillChange.send(); undoStack.append(snapshot()); if undoStack.count > 50 { undoStack.removeFirst() } }
     func undo() {
         guard let last = undoStack.popLast() else { return }
         for s in allStrips { if let v = last.0[s.id] { s.s = v } }
         master = last.1
+        closeTalkMics()
     }
     var canUndo: Bool { !undoStack.isEmpty }
 
@@ -599,6 +629,7 @@ final class AppState: ObservableObject {
         for s in allStrips { if let v = scene.strips[s.id] { s.s = v } }
         var m = scene.master; m.outputUID = master.outputUID
         master = m
+        closeTalkMics()
     }
     func deleteScene(_ scene: MixScene) { scenes.removeAll { $0.id == scene.id }; saveScenes() }
 
@@ -606,6 +637,11 @@ final class AppState: ObservableObject {
     func setBypass(_ on: Bool) {
         bypass = on
         engine.standAside(on)
+        if on {      // nothing is flowing, so no meter should look frozen mid-signal
+            for m in engine.strips.values.map({ $0.meter }) + [engine.masterMeter, engine.streamMeter, engine.meetingMeter, engine.recMeter] {
+                m.l = 0; m.r = 0; m.holdL = 0; m.holdR = 0
+            }
+        }
         if on { engine.releaseAllApps() } else { engine.syncProcesses(CA.processes()) { [weak self] in self?.rebuildStripList() }
             for s in engine.strips.values where s.kind == .app { _ = s.capture?.start(.processes(s.processObjects, mute: true)) } }
     }

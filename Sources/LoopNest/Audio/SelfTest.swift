@@ -1,6 +1,7 @@
 import Foundation
 import CRing
 import Accelerate
+import AVFoundation
 
 /// Built-in checks of LoopNest's own audio code. Run with: LoopNest --selftest (Test.command does this).
 /// These test the math and the real-time building blocks, not your hardware or macOS audio permissions.
@@ -231,6 +232,102 @@ enum SelfTest {
             check("Patchbay: merge puts every source on one pair", s.wires.count == 4 && s.wires.allSatisfy { $0.destChannel < 2 })
             var loopy = d; loopy.sources.append(RouteSource(kind: .device, ref: "LoopNest.7", name: "LoopNest Stream"))
             check("Patchbay: feedback check finds a LoopNest source", PatchOps.loopProblems([loopy]).count == 1 && PatchOps.loopProblems([d]).isEmpty)
+        }
+
+        do {   // routing desk
+            check("Desk: a playing, unmuted send is live", CableFacts().state == .live)
+            check("Desk: a muted send is waiting", CableFacts(silenced: true).state == .waiting && CableFacts(destMuted: true).state == .waiting)
+            check("Desk: a closed push-to-talk mic is armed, not live", CableFacts(talkClosed: true, silenced: true).state == .armed)
+            check("Desk: a stopped recorder is armed", CableFacts(standby: true).state == .armed)
+            check("Desk: nothing flows while LoopNest is off or the device is missing", CableFacts(bypass: true).state == .waiting && CableFacts(ready: false, talkClosed: true).state == .waiting)
+            check("Desk: a call app into the meeting mix is flagged as echo", wouldEcho(channelID: "us.zoom.xos", to: .meeting, on: true))
+            check("Desk: other sends and switching off are not flagged", !wouldEcho(channelID: "us.zoom.xos", to: .stream, on: true) && !wouldEcho(channelID: "us.zoom.xos", to: .meeting, on: false) && !wouldEcho(channelID: "com.apple.Music", to: .meeting, on: true))
+        }
+
+        do {   // audio buffer between two clocks
+            func play(inRate: Double, outRate: Double, ppm: Double, burst: Int, seconds: Double) -> (clicks: Int, underruns: Int) {
+                let ring = cring_create(96000, 2)!; defer { cring_destroy(ring) }
+                let player = RingPlayer()
+                var block = [Float](repeating: 0, count: burst * 2)
+                var l = [Float](repeating: 0, count: 512), r = l, out: [Float] = []
+                var due = 0.0, sent = 0
+                while out.count < Int(seconds * outRate) {
+                    due += 512 / outRate * inRate * (1 + ppm * 1e-6)
+                    while due >= Double(burst) {
+                        for i in 0..<burst { let v = Float(0.5 * sin(2 * .pi * 997 * (Double(sent + i) / inRate))); block[i * 2] = v; block[i * 2 + 1] = v }
+                        _ = cring_write(ring, block, UInt32(burst)); sent += burst; due -= Double(burst)
+                    }
+                    l.withUnsafeMutableBufferPointer { lp in r.withUnsafeMutableBufferPointer { rp in
+                        player.render(ring: ring, n: 512, ratio: inRate / outRate, l: lp.baseAddress!, r: rp.baseAddress!) } }
+                    out += l
+                }
+                let w = 2 * Double.pi * 997 / outRate, limit = Float(0.5 * w * w * 1.02 + 1e-4)
+                var clicks = 0
+                for i in Int(3 * outRate)..<(out.count - 1) where abs(out[i + 1] - 2 * out[i] + out[i - 1]) > limit { clicks += 1 }
+                return (clicks, player.underruns)
+            }
+            let cases: [(String, Double, Double, Double, Int)] = [("matched clocks", 48000.0, 48000.0, 0.0, 512), ("a mic clock running fast", 48000, 48000, 100, 512),
+                                              ("a mic clock running slow", 48000, 48000, -100, 512), ("44.1 kHz into 48 kHz", 44100, 48000, 0, 512),
+                                              ("audio arriving in 100 ms bursts", 48000, 48000, 0, 4800)]
+            for (name, i, o, ppm, burst) in cases {
+                let res = play(inRate: i, outRate: o, ppm: ppm, burst: burst, seconds: 300)
+                check("Playback: no clicks or dropouts with \(name)", res.clicks == 0 && res.underruns == 0, "\(res.clicks) clicks, \(res.underruns) dropouts")
+            }
+            let ring = cring_create(96000, 2)!; defer { cring_destroy(ring) }
+            let player = RingPlayer()
+            var sentAll: [Float] = [], got: [Float] = []
+            var l = [Float](repeating: 0, count: 512), r = l
+            var seed: UInt32 = 1
+            for _ in 0..<300 {
+                var block = [Float](repeating: 0, count: 1024)
+                for i in 0..<512 { seed = seed &* 1664525 &+ 1013904223; let v = Float(seed >> 8) / Float(1 << 24) - 0.5; block[i * 2] = v; block[i * 2 + 1] = v; sentAll.append(v) }
+                _ = cring_write(ring, block, 512)
+                l.withUnsafeMutableBufferPointer { lp in r.withUnsafeMutableBufferPointer { rp in player.render(ring: ring, n: 512, ratio: 1, l: lp.baseAddress!, r: rp.baseAddress!) } }
+                got += l
+            }
+            let probe = Array(got[20000..<20064])
+            let at = (0..<20064).first { k in (0..<64).allSatisfy { sentAll[k + $0] == probe[$0] } }
+            var same = false
+            if let at { same = (20000..<got.count).allSatisfy { got[$0] == sentAll[$0 - 20000 + at] } }
+            check("Playback: matched clocks give back the same samples, bit for bit", same)
+        }
+
+        do {   // a send that only feeds a ring (Stream, Meeting, cue, sub mixes) must still be rendered
+            let engine = AVAudioEngine(), format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
+            var n = 0
+            let source = AVAudioSourceNode(format: format) { _, _, frames, abl in
+                for b in UnsafeMutableAudioBufferListPointer(abl) {
+                    let d = b.mData!.assumingMemoryBound(to: Float.self)
+                    for i in 0..<Int(frames) { d[i] = 0.25 * Float(sin(2 * Double.pi * 440 * Double(n + i) / 48000)) }
+                }
+                n += Int(frames); return noErr
+            }
+            var peak: Float = 0
+            let tap = PassTap { frames, abl in
+                for b in UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: abl)) {
+                    guard let d = b.mData?.assumingMemoryBound(to: Float.self) else { continue }
+                    for i in 0..<Int(frames) { peak = max(peak, abs(d[i])) }
+                }
+            }
+            let silent = AVAudioMixerNode()
+            engine.attach(source); engine.attach(tap.node); engine.attach(silent)
+            var outPeak: Float = 0
+            do {
+                try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 512)
+                engine.connect(source, to: tap.node, format: format)
+                engine.connect(tap.node, to: silent, format: format)
+                engine.connect(silent, to: engine.mainMixerNode, format: format)
+                silent.outputVolume = 0
+                try engine.start()
+                let out = AVAudioPCMBuffer(pcmFormat: engine.manualRenderingFormat, frameCapacity: 512)!
+                for _ in 0..<50 {
+                    _ = try engine.renderOffline(512, to: out)
+                    for i in 0..<Int(out.frameLength) { outPeak = max(outPeak, abs(out.floatChannelData![0][i])) }
+                }
+                engine.stop()
+            } catch { lines.append("      offline engine error: \(error.localizedDescription)") }
+            check("Sends: a ring-only branch receives the audio", peak > 0.24 && peak < 0.26, String(format: "peak %.3f", peak))
+            check("Sends: that branch stays silent at the output", outPeak == 0, String(format: "peak %.3f", outPeak))
         }
 
         lines.append("")

@@ -6,11 +6,12 @@ import os
 
 /// Immutable snapshot handed to the render thread.
 final class RoutePlan {
-    struct Src { let ring: OpaquePointer; let gain: Float; let scratch: UnsafeMutablePointer<Float> }
+    struct Src { let capture: AudioCapture; let gain: Float; let player: RingPlayer
+                 let l: UnsafeMutablePointer<Float>; let r: UnsafeMutablePointer<Float> }
     var srcs: [Src] = []
     var wires: [(src: Int, srcCh: Int, dest: Int)] = []
     var outGain: Float = 1
-    deinit { for s in srcs { s.scratch.deallocate() } }
+    deinit { for s in srcs { s.l.deallocate(); s.r.deallocate() } }
 }
 
 /// One Loopback-style virtual device: captures sources, mixes them through wires into the channels of a
@@ -20,6 +21,7 @@ final class DeviceRouter {
     private let engine = AVAudioEngine()
     private var monitorEngine: AVAudioEngine?
     private var captures: [UUID: AudioCapture] = [:]
+    private var players: [UUID: RingPlayer] = [:]
     private let lock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
     private var plan = RoutePlan()
     private var monitorRing: OpaquePointer = cring_create(48000, 2)!
@@ -59,33 +61,31 @@ final class DeviceRouter {
         let monitorScratch = UnsafeMutablePointer<Float>.allocate(capacity: 16384 * 2)
         monitorScratch.initialize(repeating: 0, count: 16384 * 2)
 
+        let outRate = fmt.sampleRate
+        var current = RoutePlan()
         let node = AVAudioSourceNode(format: fmt) { [weak self] _, _, frames, abl in
             guard let self else { return noErr }
             let list = UnsafeMutableAudioBufferListPointer(abl)
             let n = min(Int(frames), 16384)
             for b in list { if let d = b.mData { memset(d, 0, Int(b.mDataByteSize)) } }
+            // If the main thread is swapping plans right now, keep playing the previous one instead of going silent.
             if os_unfair_lock_trylock(self.lock) {
-                let p = self.plan
+                current = self.plan
                 os_unfair_lock_unlock(self.lock)
-                for s in p.srcs {
-                    var avail = Int(cring_available(s.ring))
-                    while avail > n * 4 + 4800 {
-                        let drop = min(avail - n * 2, 16384)
-                        _ = cring_read(s.ring, s.scratch, UInt32(drop)); avail -= drop
-                    }
-                    _ = cring_read(s.ring, s.scratch, UInt32(n))
-                }
-                for w in p.wires where w.dest < list.count {
-                    guard let out = list[w.dest].mData?.assumingMemoryBound(to: Float.self) else { continue }
-                    let s = p.srcs[w.src]
-                    for i in 0..<n { out[i] += s.scratch[i * 2 + w.srcCh] * s.gain }
-                }
-                for c in 0..<min(ch, list.count) {
-                    guard let out = list[c].mData?.assumingMemoryBound(to: Float.self) else { continue }
-                    var peak: Float = 0
-                    for i in 0..<n { out[i] *= p.outGain; peak = max(peak, abs(out[i])) }
-                    levelsPtr[c] = peak
-                }
+            }
+            let p = current
+            for s in p.srcs { s.player.render(ring: s.capture.ring, n: n, ratio: s.capture.rate / outRate, l: s.l, r: s.r) }
+            for w in p.wires where w.dest < list.count {
+                guard let out = list[w.dest].mData?.assumingMemoryBound(to: Float.self) else { continue }
+                let s = p.srcs[w.src]
+                let feed = w.srcCh == 0 ? s.l : s.r
+                for i in 0..<n { out[i] += feed[i] * s.gain }
+            }
+            for c in 0..<min(ch, list.count) {
+                guard let out = list[c].mData?.assumingMemoryBound(to: Float.self) else { continue }
+                var peak: Float = 0
+                for i in 0..<n { out[i] *= p.outGain; peak = max(peak, abs(out[i])) }
+                levelsPtr[c] = peak
             }
             if list.count > 0, let l = list[0].mData?.assumingMemoryBound(to: Float.self) {
                 let r = (list.count > 1 ? list[1].mData : list[0].mData)!.assumingMemoryBound(to: Float.self)
@@ -104,6 +104,7 @@ final class DeviceRouter {
     func stop() {
         for c in captures.values { c.stop() }
         captures.removeAll()
+        players.removeAll()
         monitorEngine?.stop(); monitorEngine = nil
         if running { engine.stop() }
         running = false; statusText = "Stopped"
@@ -119,17 +120,14 @@ final class DeviceRouter {
         let rate = m.outputNode.inputFormat(forBus: 0).sampleRate
         let fmt = AVAudioFormat(standardFormatWithSampleRate: rate > 0 ? rate : 48000, channels: 2)!
         let ring = monitorRing
-        let scratch = UnsafeMutablePointer<Float>.allocate(capacity: 16384 * 2)
-        scratch.initialize(repeating: 0, count: 16384 * 2)
+        let player = RingPlayer()
+        let deviceRate = engine.outputNode.inputFormat(forBus: 0).sampleRate
+        let ratio = (deviceRate > 0 ? deviceRate : 48000) / fmt.sampleRate
         let node = AVAudioSourceNode(format: fmt) { _, _, frames, abl in
             let list = UnsafeMutableAudioBufferListPointer(abl)
-            let n = min(Int(frames), 16384)
-            var avail = Int(cring_available(ring))
-            while avail > n * 4 + 4800 { let d = min(avail - n * 2, 16384); _ = cring_read(ring, scratch, UInt32(d)); avail -= d }
-            _ = cring_read(ring, scratch, UInt32(n))
             guard list.count >= 2, let l = list[0].mData?.assumingMemoryBound(to: Float.self),
                   let r = list[1].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
-            for i in 0..<n { l[i] = scratch[i * 2]; r[i] = scratch[i * 2 + 1] }
+            player.render(ring: ring, n: Int(frames), ratio: ratio, l: l, r: r)
             return noErr
         }
         m.attach(node); m.connect(node, to: m.outputNode, format: fmt)
@@ -141,7 +139,7 @@ final class DeviceRouter {
     func rebuild() {
         let active = config.sources.filter { $0.enabled }
         let activeIDs = Set(active.map { $0.id })
-        for (id, c) in captures where !activeIDs.contains(id) { c.stop(); captures[id] = nil }
+        for (id, c) in captures where !activeIDs.contains(id) { c.stop(); captures[id] = nil; players[id] = nil }
 
         let procs = CA.processes()
         let newPlan = RoutePlan()
@@ -158,11 +156,14 @@ final class DeviceRouter {
                     if let d = CA.deviceID(forUID: src.ref) { _ = cap.start(.device(d)) }
                 }
             }
-            let scratch = UnsafeMutablePointer<Float>.allocate(capacity: 16384 * 2)
-            scratch.initialize(repeating: 0, count: 16384 * 2)
+            cap.refreshRate()
+            let player = players[src.id] ?? RingPlayer()
+            players[src.id] = player
+            let l = UnsafeMutablePointer<Float>.allocate(capacity: 16384), rr = UnsafeMutablePointer<Float>.allocate(capacity: 16384)
+            l.initialize(repeating: 0, count: 16384); rr.initialize(repeating: 0, count: 16384)
             let g: Float = src.mute ? 0 : pow(10, src.volumeDB / 20)
             indexOf[src.id] = newPlan.srcs.count
-            newPlan.srcs.append(.init(ring: cap.ring, gain: g, scratch: scratch))
+            newPlan.srcs.append(.init(capture: cap, gain: g, player: player, l: l, r: rr))
         }
         for w in config.wires {
             if let i = indexOf[w.sourceID], w.destChannel < channelCount { newPlan.wires.append((i, w.srcChannel, w.destChannel)) }

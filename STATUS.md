@@ -1,6 +1,24 @@
 # LoopNest status: what is built, tested and verified
 
-Legend: **Verified** = seen working on screen or by reading real output. **Self-tested** = covered by `Test.command` (34 checks, all passing on the last run, 22 Nov). **Built** = compiles and is in the app but not checked beyond that. **Not built** = not done.
+Legend: **Verified** = seen working on screen or by reading real output. **Self-tested** = covered by `Test.command` (49 checks, all passing on the last run, 29 Dec). **Built** = compiles and is in the app but not checked beyond that. **Not built** = not done.
+
+## Audio playback (29 Dec)
+- Verified: the build with the new playback buffer compiles and launches. Health showed 0 stream underruns and 0 audio restarts shortly after launch.
+- Self-tested: no clicks or dropouts in simulated matched, fast, slow, 44.1 to 48 kHz and 100 ms burst cases; matched clocks return the same samples bit for bit (6 checks).
+- Verified: a 79 s recording of the stream mix (built-in mic only) matches the raw mic track bit for bit, offset 256 samples; no full-scale samples; Health showed 0 underruns, 0 restarts.
+- Verified: the new driver installs and LoopNest Stream comes up at 48 kHz. Installed copy in /Applications matches the build.
+- Note: copy the app with ditto or Finder. A copy made through the Cowork file bridge kept owner-only permissions, and the driver installed from it did not load.
+- Verified (29 Dec, ~midnight): OBS receives LoopNest Stream. A 23 s OBS recording of the new build with Logic Pro playing has audio (peak -8.3 dB, no silent gaps of 5 ms or more, no full-scale samples).
+- Cause of the earlier silence: the Stream, Meeting, cue, record-mix and sub-mix feeds used AVAudioSinkNode, which is only driven from the input chain, so nothing reached their buffers while the meters still moved. Replaced by a render tap (Audio/PassTap.swift), with 2 self-tests.
+- Verified (30 Dec): /Applications/LoopNest.app replaced with this build; with it running, the LoopNest Stream device carries audio.
+- Built, not tried: listening test by ear, Meeting mix in a call app, cue, sub-mix outputs, convolution reverb, Routing virtual devices.
+- Seen: Health counted the built-in mic hitting full scale 36 times. This is measured on the raw input, before LoopNest processes it.
+
+## Desk page (29 Dec)
+- Verified: the new build compiles, launches (in Safe Mode after the earlier unclean exit, then normally), and the Desk page shows channel rows, the four destination cards and Live/Armed cables. Dragging from a channel's jack to the Meeting card made a cable, Undo removed it, and turning Push to talk on muted the mic and dashed its cables.
+- Self-tested: cable states (live, armed, waiting) and the call-app echo rule (7 checks).
+- Built, not tried: removing a cable with the hover button, holding "Hold to talk", the "Keep it out / Send anyway" prompt (needs a call app as a channel), Add channel, the Inputs/Apps filter, "Record this mix". No sound was listened to.
+- Limit: the echo prompt covers the Desk and the Console's Meeting button only. Scenes and the remote control can still send a call app into the meeting mix.
 
 ## Verified
 - Stereo pan (separate left and right) on app/mic channels, Logic-style display, double-click reset
@@ -84,7 +102,7 @@ Lock-free ring buffer, automatic level (AGC), noise gate, chorus/flanger/phaser/
 - Patch tools (22 Nov, Routing tab): swap a source's left and right, make it mono, merge every source onto outputs 1 and 2, swap two output channels, copy one output channel to another, plus an orange "Feedback risk" label when a device takes a LoopNest device as input or plays to LoopNest. Self-tested (6 checks pass). Verified on screen: "Swap its left and right" for Logic Pro crossed and then restored the wires. NOT tried on screen: mono, merge, output swap/copy; not tested by ear.
 - Audio Unit plug-ins (22 Nov): one insert slot on every channel (channel options) and one on the master (FX tab, bottom card), effects only (stereo), loaded outside LoopNest, state saved with the setup, auto-bypassed in Safe Mode, crash guard turns a plug-in off if it was loading when LoopNest last crashed (Settings > Allow blocked plug-ins again). Verified on screen with Apple AUDelay on the master: it lists installed plug-ins, loads without crash, its own window opens, Bypass ticks, Remove clears it. Also verified on screen: AUDelay loads on a channel (channel name/icon popover, Plug-in row) without a crash, and a master plug-in is restored after quitting and reopening LoopNest. NOT tested: audio actually passing through a plug-in (LoopNest was switched OFF during the test), restoring a plug-in's own saved settings, a channel plug-in after restart (app channels are not re-created until the app plays sound), the crash guard, third-party plug-ins, CPU cost.
 
-- OBS gets no sound from LoopNest Stream (22 Nov, investigated, NOT resolved): OBS's source was set to the MacBook microphone and hidden (fixed in OBS); LoopNest OFF sends nothing (status line and Stream page now say so); LoopNest now re-attaches the Stream and Meeting devices when macOS changes their ID or sample rate (built, 34 self-tests pass). After the last rebuild the built-in test tone reached LoopNest's Stream meters but OBS's meter stayed silent, so audio into OBS is NOT confirmed working. Next check: Stream page > Apply (asks your password, restarts macOS audio), then re-pick LoopNest Stream in OBS and press the test tone.
+- Fixed 29 Dec: OBS got no sound from LoopNest Stream (open since 22 Nov). See Audio playback above.
 
 ## Not built
 - Patchbay: full loop detection across devices beyond the simple check (see Patch tools note above)

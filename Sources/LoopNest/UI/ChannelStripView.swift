@@ -36,7 +36,7 @@ struct ChannelStripView: View {
                     .help("Hear this channel on your speakers / headphones")
                 PillButton(label: "Stream", on: strip.s.toStream, tint: Theme.red) { strip.s.toStream.toggle() }
                     .help("Send this channel to the LoopNest Stream device (OBS, vMix, ...)")
-                PillButton(label: "Meeting", on: strip.s.toMeeting, tint: Theme.blue) { strip.s.toMeeting.toggle() }
+                PillButton(label: "Meeting", on: strip.s.toMeeting, tint: Theme.blue) { app.requestRoute(strip, to: .meeting, on: !strip.s.toMeeting) }
                     .help("Send this channel to the LoopNest Meeting device, a second mix for Zoom, Meet or Teams. Leave out what the people on the call should not hear.")
             }
             HStack(spacing: 4) {

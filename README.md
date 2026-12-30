@@ -21,7 +21,7 @@ A Mac app that combines virtual audio devices and routing (like Rogue Amoeba Loo
 ```
 ./Package.command   # builds dist/LoopNest-<version>.dmg
 ./Build.command     # builds build/LoopNest.app only
-./Test.command      # 34 self-tests
+./Test.command      # 49 self-tests
 ./Publish.command   # puts the project on your GitHub account
 ```
 Then follow docs/INSTALL.md.

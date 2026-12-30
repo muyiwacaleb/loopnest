@@ -111,8 +111,10 @@ final class MixerEngine {
         componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0))
     let loudness = LoudnessMeter()
     let streamMeter = Meter()
+    let meetingMeter = Meter()
+    let recMeter = Meter()
     let streamRing: OpaquePointer = cring_create(96000, 2)!
-    var streamFeed: AVAudioSinkNode!
+    var streamFeed: PassTap!
     let masterPlugin = PluginSlot()
     /// Meeting mix: only channels with "Meeting" on -> limiter -> ring -> LoopNest Meeting device.
     let meetingBus = AVAudioMixerNode()
@@ -120,17 +122,17 @@ final class MixerEngine {
         componentType: kAudioUnitType_Effect, componentSubType: kAudioUnitSubType_PeakLimiter,
         componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0))
     let meetingRing: OpaquePointer = cring_create(96000, 2)!
-    var meetingFeed: AVAudioSinkNode!
+    var meetingFeed: PassTap!
     let analyzer = StreamAnalyzer()
     /// Recording mix: only channels with "Recording" on. Separate from the Stream mix.
     let recBus = AVAudioMixerNode()
     /// Cue (PFL) bus: channels with PFL on, taken before their faders, played on the headphone output.
     let cueBus = AVAudioMixerNode()
-    var cueFeed: AVAudioSinkNode!
+    var cueFeed: PassTap!
     let cueRing: OpaquePointer = cring_create(48000, 2)!
     var cueUID: String?
     private var cueTarget: String?
-    var recMixFeed: AVAudioSinkNode!
+    var recMixFeed: PassTap!
     let streamRecRing: OpaquePointer = cring_create(96000, 2)!     // copy of the stream mix for the recorder
     let recMixRing: OpaquePointer = cring_create(96000, 2)!
     let streamMonRing: OpaquePointer = cring_create(96000, 2)!     // copy of the stream mix for "listen to what OBS gets"
@@ -155,7 +157,9 @@ final class MixerEngine {
     /// After each submix: this mixer feeds the main, stream and recording mixes (silenced by "only to its own device").
     let subToMix = [AVAudioMixerNode(), AVAudioMixerNode()]
     let subRing: [OpaquePointer] = [cring_create(96000, 2)!, cring_create(96000, 2)!]
-    var subFeed: [AVAudioSinkNode] = []
+    var subFeed: [PassTap] = []
+    /// Volume 0 path to the output, so that branches which only feed a PassTap are still rendered.
+    let silent = AVAudioMixerNode()
     var subOutTarget: [String?] = [nil, nil]
     let subEQ = [AVAudioUnitEQ(numberOfBands: 3), AVAudioUnitEQ(numberOfBands: 3)]
     let subComp = [0, 1].map { _ in AVAudioUnitEffect(audioComponentDescription: AudioComponentDescription(
@@ -195,7 +199,7 @@ final class MixerEngine {
 
     // MARK: master chain
     private func buildMasterGraph() {
-        for n in [meetingBus, meetingLimiter, masterBus, streamBus, recBus, cueBus, streamEQ, streamComp, streamLimiter, streamSink, streamDelay, monitorDelay, masterEQ, fxFilter, fxDist, fxPitch, fxGlue, limiter, outMixer, reverbIn, reverb, reverbOut, delayIn, delay, delayOut, subIn[0], subIn[1], subEQ[0], subEQ[1], subComp[0], subComp[1], subToMix[0], subToMix[1]] as [AVAudioNode] {
+        for n in [meetingBus, meetingLimiter, masterBus, streamBus, recBus, cueBus, streamEQ, streamComp, streamLimiter, streamSink, silent, streamDelay, monitorDelay, masterEQ, fxFilter, fxDist, fxPitch, fxGlue, limiter, outMixer, reverbIn, reverb, reverbOut, delayIn, delay, delayOut, subIn[0], subIn[1], subEQ[0], subEQ[1], subComp[0], subComp[1], subToMix[0], subToMix[1]] as [AVAudioNode] {
             engine.attach(n)
         }
         for i in 0..<2 {
@@ -207,19 +211,19 @@ final class MixerEngine {
             engine.connect(subEQ[i], to: subComp[i], format: format)
             let ring = subRing[i], fl = flags, flagIdx = 4 + i
             let scratch = UnsafeMutablePointer<Float>.allocate(capacity: 16384 * 2); scratch.initialize(repeating: 0, count: 16384 * 2)
-            let feed = AVAudioSinkNode { _, frames, abl in
-                guard fl[flagIdx] != 0 else { return noErr }
+            let feed = PassTap { frames, abl in
+                guard fl[flagIdx] != 0 else { return }
                 let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: abl))
                 guard list.count >= 2, let l = list[0].mData?.assumingMemoryBound(to: Float.self),
-                      let r = list[1].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+                      let r = list[1].mData?.assumingMemoryBound(to: Float.self) else { return }
                 let n = min(Int(frames), 16384)
                 for k in 0..<n { scratch[k * 2] = l[k]; scratch[k * 2 + 1] = r[k] }
                 _ = cring_write(ring, scratch, UInt32(n))
-                return noErr
             }
-            subFeed.append(feed); engine.attach(feed)
+            subFeed.append(feed); engine.attach(feed.node)
+            engine.connect(feed.node, to: silent, fromBus: 0, toBus: silent.nextAvailableInputBus, format: format)
             engine.connect(b, to: [AVAudioConnectionPoint(node: subToMix[i], bus: 0),
-                                   AVAudioConnectionPoint(node: feed, bus: 0)], fromBus: 0, format: format)
+                                   AVAudioConnectionPoint(node: feed.node, bus: 0)], fromBus: 0, format: format)
             engine.connect(subToMix[i], to: [AVAudioConnectionPoint(node: masterBus, bus: masterBus.nextAvailableInputBus),
                                    AVAudioConnectionPoint(node: streamBus, bus: streamBus.nextAvailableInputBus),
                                    AVAudioConnectionPoint(node: recBus, bus: recBus.nextAvailableInputBus)], fromBus: 0, format: format)
@@ -240,7 +244,7 @@ final class MixerEngine {
         engine.connect(monitorDelay, to: outMixer, format: format)
         engine.connect(outMixer, to: engine.outputNode, format: nil)
         // Shared FX: strips -> reverbIn -> reverb -> reverbOut -> masterBus
-        conv.install(engine: engine, input: reverbIn, builtIn: reverb, output: reverbOut, format: format)
+        conv.install(engine: engine, input: reverbIn, builtIn: reverb, output: reverbOut, silent: silent, format: format)
         engine.connect(reverb, to: reverbOut, format: format)
         engine.connect(reverbOut, to: [AVAudioConnectionPoint(node: masterBus, bus: masterBus.nextAvailableInputBus),
                                        AVAudioConnectionPoint(node: streamBus, bus: streamBus.nextAvailableInputBus),
@@ -261,64 +265,66 @@ final class MixerEngine {
         engine.connect(streamComp, to: streamLimiter, format: format)
         // Real-time feed of the stream mix into the ring (one small block per engine cycle, no tap latency).
         let feedRing = streamRing, feedScratch = streamScratch, monRing = streamMonRing, srecRing = streamRecRing, fl = flags, health = Health.shared
-        streamFeed = AVAudioSinkNode { _, frames, abl in
+        streamFeed = PassTap { frames, abl in
             let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: abl))
             guard list.count >= 2, let l = list[0].mData?.assumingMemoryBound(to: Float.self),
-                  let r = list[1].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+                  let r = list[1].mData?.assumingMemoryBound(to: Float.self) else { return }
             let n = min(Int(frames), 16384)
             for i in 0..<n { feedScratch[i * 2] = l[i]; feedScratch[i * 2 + 1] = r[i] }
             _ = cring_write(feedRing, feedScratch, UInt32(n))
             if fl[0] != 0 { _ = cring_write(monRing, feedScratch, UInt32(n)) }
             if fl[1] != 0 { let w = Int(cring_write(srecRing, feedScratch, UInt32(n))); if w < n { health.recDropped &+= n - w } }
-            return noErr
         }
-        engine.attach(streamFeed)
+        engine.attach(streamFeed.node)
         let mRing = meetingRing, mScratch = UnsafeMutablePointer<Float>.allocate(capacity: 16384 * 2)
         mScratch.initialize(repeating: 0, count: 16384 * 2)
-        meetingFeed = AVAudioSinkNode { _, frames, abl in
+        meetingFeed = PassTap { frames, abl in
             let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: abl))
             guard list.count >= 2, let l = list[0].mData?.assumingMemoryBound(to: Float.self),
-                  let r = list[1].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+                  let r = list[1].mData?.assumingMemoryBound(to: Float.self) else { return }
             let n = min(Int(frames), 16384)
             for i in 0..<n { mScratch[i * 2] = l[i]; mScratch[i * 2 + 1] = r[i] }
             _ = cring_write(mRing, mScratch, UInt32(n))
-            return noErr
         }
-        engine.attach(meetingFeed)
+        engine.attach(meetingFeed.node)
         engine.connect(meetingBus, to: meetingLimiter, format: format)
-        engine.connect(meetingLimiter, to: meetingFeed, format: format)
+        engine.connect(meetingLimiter, to: meetingFeed.node, format: format)
+        engine.connect(meetingFeed.node, to: silent, fromBus: 0, toBus: silent.nextAvailableInputBus, format: format)
         let recRingLocal = recMixRing, recScratch = UnsafeMutablePointer<Float>.allocate(capacity: 16384 * 2)
         recScratch.initialize(repeating: 0, count: 16384 * 2)
-        recMixFeed = AVAudioSinkNode { _, frames, abl in
-            guard fl[2] != 0 else { return noErr }
+        recMixFeed = PassTap { frames, abl in
+            guard fl[2] != 0 else { return }
             let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: abl))
             guard list.count >= 2, let l = list[0].mData?.assumingMemoryBound(to: Float.self),
-                  let r = list[1].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+                  let r = list[1].mData?.assumingMemoryBound(to: Float.self) else { return }
             let n = min(Int(frames), 16384)
             for i in 0..<n { recScratch[i * 2] = l[i]; recScratch[i * 2 + 1] = r[i] }
             let w = Int(cring_write(recRingLocal, recScratch, UInt32(n))); if w < n { health.recDropped &+= n - w }
-            return noErr
         }
-        engine.attach(recMixFeed)
-        engine.connect(recBus, to: recMixFeed, format: format)
+        engine.attach(recMixFeed.node)
+        engine.connect(recBus, to: recMixFeed.node, format: format)
+        engine.connect(recMixFeed.node, to: silent, fromBus: 0, toBus: silent.nextAvailableInputBus, format: format)
         let cueRingLocal = cueRing, cueScratch = UnsafeMutablePointer<Float>.allocate(capacity: 16384 * 2)
         cueScratch.initialize(repeating: 0, count: 16384 * 2)
-        cueFeed = AVAudioSinkNode { _, frames, abl in
-            guard fl[3] != 0 else { return noErr }
+        cueFeed = PassTap { frames, abl in
+            guard fl[3] != 0 else { return }
             let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: abl))
             guard list.count >= 2, let l = list[0].mData?.assumingMemoryBound(to: Float.self),
-                  let r = list[1].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+                  let r = list[1].mData?.assumingMemoryBound(to: Float.self) else { return }
             let n = min(Int(frames), 16384)
             for i in 0..<n { cueScratch[i * 2] = l[i]; cueScratch[i * 2 + 1] = r[i] }
             _ = cring_write(cueRingLocal, cueScratch, UInt32(n))
-            return noErr
         }
-        engine.attach(cueFeed)
-        engine.connect(cueBus, to: cueFeed, format: format)
+        engine.attach(cueFeed.node)
+        engine.connect(cueBus, to: cueFeed.node, format: format)
+        engine.connect(cueFeed.node, to: silent, fromBus: 0, toBus: silent.nextAvailableInputBus, format: format)
         engine.connect(streamLimiter, to: streamDelay, format: format)
-        engine.connect(streamDelay, to: [AVAudioConnectionPoint(node: streamSink, bus: 0), AVAudioConnectionPoint(node: streamFeed, bus: 0)], fromBus: 0, format: format)
+        engine.connect(streamDelay, to: streamFeed.node, format: format)
+        engine.connect(streamFeed.node, to: streamSink, format: format)
         for d in [streamDelay, monitorDelay] { d.wetDryMix = 100; d.feedback = 0; d.lowPassCutoff = 20000; d.bypass = true }
         engine.connect(streamSink, to: masterBus, format: format)
+        silent.outputVolume = 0
+        engine.connect(silent, to: masterBus, fromBus: 0, toBus: masterBus.nextAvailableInputBus, format: format)
         loudness.setRate(format.sampleRate)
         streamScratch.initialize(repeating: 0, count: 16384 * 2)
         let sm = streamMeter, loud = loudness, an = analyzer
@@ -333,7 +339,16 @@ final class MixerEngine {
             loud.process(ch[0], r, n)
             an.process(ch[0], r, n)
         }
-        recBus.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buf, _ in self?.recMixTap?(buf) }
+        let rm = recMeter, mm = meetingMeter
+        func measure(_ buf: AVAudioPCMBuffer, into meter: Meter) {
+            guard let ch = buf.floatChannelData else { return }
+            var l: Float = 0, r: Float = 0
+            vDSP_maxmgv(ch[0], 1, &l, vDSP_Length(buf.frameLength))
+            vDSP_maxmgv(ch[buf.format.channelCount > 1 ? 1 : 0], 1, &r, vDSP_Length(buf.frameLength))
+            meter.l = l; meter.r = r
+        }
+        recBus.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buf, _ in self?.recMixTap?(buf); measure(buf, into: rm) }
+        meetingLimiter.installTap(onBus: 0, bufferSize: 1024, format: format) { buf, _ in measure(buf, into: mm) }
         reverb.wetDryMix = 100
         delay.wetDryMix = 100
         applyMaster()
@@ -421,6 +436,7 @@ final class MixerEngine {
     func applyMaster() {
         syncMasterPlugin()
         for (i, g) in master.eq.enumerated() { masterEQ.bands[i].gain = master.eqEnabled ? g : 0 }
+        masterEQ.bypass = !master.eqEnabled || master.eq.allSatisfy { $0 == 0 }
         limiter.bypass = !master.limiterOn
         outMixer.outputVolume = master.mute ? 0 : pow(10, master.gainDB / 20) * (master.dim ? 0.1 : 1)   // DIM = -20 dB
         monoFlag.pointee = master.mono
@@ -466,6 +482,7 @@ final class MixerEngine {
         delay.delayTime = TimeInterval(master.delayTime)
         delay.feedback = master.delayFeedback
         // Extra FX
+        fxFilter.bypass = !master.filterOn || safeMode
         fxFilter.bands[0].frequency = master.hpHz; fxFilter.bands[0].bypass = !master.filterOn
         fxFilter.bands[1].frequency = master.lpHz; fxFilter.bands[1].bypass = !master.filterOn
         fxDist.bypass = !master.distOn
@@ -489,6 +506,8 @@ final class MixerEngine {
             for i in 0..<10 { streamEQ.bands[i].gain = 0 }
             for i in 0..<2 { subComp[i].bypass = true; for b in 0..<3 { subEQ[i].bands[b].gain = 0 } }
         }
+        streamEQ.bypass = (0..<10).allSatisfy { streamEQ.bands[$0].gain == 0 }
+        for i in 0..<2 { subEQ[i].bypass = (0..<3).allSatisfy { subEQ[i].bands[$0].gain == 0 } }
         for s in strips.values { apply(s) }
     }
 
@@ -496,6 +515,7 @@ final class MixerEngine {
         let f = safeMode ? ChannelFX() : requested
         if f == s.lastFX { return }
         s.lastFX = f
+        s.fxFilter.bypass = !f.filterOn
         s.fxFilter.bands[0].frequency = f.hpHz; s.fxFilter.bands[0].bypass = !f.filterOn
         s.fxFilter.bands[1].frequency = f.lpHz; s.fxFilter.bands[1].bypass = !f.filterOn
         s.fxDist.bypass = !f.distOn
@@ -532,7 +552,7 @@ final class MixerEngine {
         let cap = AudioCapture()
         strip.capture = cap
         strip.voice.rate = format.sampleRate
-        let node = ringSource(ring: cap.ring, srcRate: format.sampleRate, voice: strip.voice, pan: strip.panG, mod: strip.mod)
+        let node = ringSource(ring: cap.ring, srcRate: format.sampleRate, voice: strip.voice, capture: cap, pan: strip.panG, mod: strip.mod)
         strip.source = node
         attach(strip)
         strips[strip.id] = strip
@@ -588,6 +608,7 @@ final class MixerEngine {
 
     /// Re-open input devices that were unplugged / dropped (called every few seconds).
     func reconnectInputs() {
+        for s in strips.values { s.capture?.refreshRate() }
         for s in strips.values where s.kind == .input {
             guard let cap = s.capture, let uid = s.inputUID else { continue }
             var dev = inputDeviceID(uid)
@@ -682,6 +703,7 @@ final class MixerEngine {
         strip.mixer = AVAudioMixerNode()
         strip.fxFilter.bands[0].filterType = .highPass; strip.fxFilter.bands[0].frequency = 80; strip.fxFilter.bands[0].bypass = true
         strip.fxFilter.bands[1].filterType = .lowPass; strip.fxFilter.bands[1].frequency = 8000; strip.fxFilter.bands[1].bypass = true
+        strip.fxFilter.bypass = true
         strip.fxDist.bypass = true; strip.fxPitch.bypass = true; strip.fxGlue.bypass = true
         engine.attach(strip.source); engine.attach(strip.eq); engine.attach(strip.comp); engine.attach(strip.mixer)
         for n in [strip.fxFilter, strip.fxDist, strip.fxPitch, strip.fxGlue] as [AVAudioNode] { engine.attach(n) }
@@ -744,6 +766,7 @@ final class MixerEngine {
         guard let eq = s.eq, let mixer = s.mixer else { return }
         let st = s.s
         for i in 0..<10 { eq.bands[i].gain = st.eqEnabled ? st.eq[i] : 0 }
+        eq.bypass = !st.eqEnabled || st.eq.allSatisfy { $0 == 0 }
         // Compressor (Apple DynamicsProcessor). Ratio is approximated through headroom.
         s.comp.bypass = !st.compEnabled
         let au = s.comp.audioUnit
@@ -783,6 +806,9 @@ final class MixerEngine {
         s.panG[1] = sL * (b * kA + d * kB)     // left in  -> right out
         s.panG[2] = sR * (a * kB + c * kA)     // right in -> left out
         s.panG[3] = sR * (b * kB + d * kA)     // right in -> right out
+        for k in 0..<4 {      // rounding leftovers would otherwise re-mix every sample at the default position
+            if abs(s.panG[k]) < 1e-6 { s.panG[k] = 0 } else if abs(s.panG[k] - 1) < 1e-6 { s.panG[k] = 1 }
+        }
         applyChannelFX(s, st.fx)
         routeStrip(s, to: st.outputUID)
         let direct: Float = (st.subOnly && (st.sub1 > 0 || st.sub2 > 0)) ? 0 : 1      // "only through submix": the direct paths go quiet

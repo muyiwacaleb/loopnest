@@ -76,7 +76,14 @@ final class AudioCapture {
             AudioHardwareDestroyProcessTap(tap); tapID = AudioObjectID(kAudioObjectUnknown); return false
         }
         aggID = agg
+        rate = CA.nominalRate(agg)
         return startIO(on: agg)
+    }
+
+    /// The device's sample rate can change while we capture (another app, a headset switching to call mode).
+    func refreshRate() {
+        let dev = aggID != kAudioObjectUnknown ? aggID : devID
+        if running && dev != kAudioObjectUnknown { rate = CA.nominalRate(dev) }
     }
 
     private func startDevice(_ id: AudioObjectID) -> Bool {
@@ -104,12 +111,14 @@ final class AudioCapture {
         var frames = 0
         scratch.withUnsafeMutableBufferPointer { sp in
             let out = sp.baseAddress!
-            if abl.count == 1 {
-                let b = abl[0]
+            // For an app tap, the output device's own inputs (an audio interface's mics) come first and the tap is last.
+            let isTap = aggID != kAudioObjectUnknown
+            if abl.count == 1 || isTap {
+                let b = abl[abl.count - 1]
                 let ch = Int(b.mNumberChannels)
                 guard let data = b.mData?.assumingMemoryBound(to: Float.self), ch > 0 else { return }
                 frames = min(Int(b.mDataByteSize) / (MemoryLayout<Float>.size * ch), 16384)
-                let off = min(channelOffset, ch - 1)
+                let off = isTap ? 0 : min(channelOffset, ch - 1)
                 for i in 0..<frames {
                     let a = data[i * ch + off]
                     out[i * 2] = a

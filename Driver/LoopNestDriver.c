@@ -29,6 +29,7 @@ typedef struct {
     UInt32 ioCount;
     double ticksPerFrame;
     Float32 *ring;
+    UInt64 written;      // sample time just past the newest audio in the ring
 } Dev;
 
 static Dev gDev[MAX_DEVICES];
@@ -339,6 +340,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef drv, AudioObjectID dev, UInt3
     Dev *d = &gDev[i];
     if (d->ioCount == 0) {
         d->anchor = mach_absolute_time();
+        d->written = 0;
         memset(d->ring, 0, (size_t)RING_FRAMES * d->channels * sizeof(Float32));
     }
     d->ioCount++;
@@ -388,14 +390,23 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef drv, AudioObjectID dev,
         UInt64 t = (UInt64)ci->mInputTime.mSampleTime;
         for (UInt32 f = 0; f < frames; f++) {
             UInt32 idx = (UInt32)((t + f) % RING_FRAMES);
-            memcpy(&buf[(size_t)f * ch], &d->ring[(size_t)idx * ch], ch * sizeof(Float32));
+            // Only hand out audio that was really written: otherwise silence, never a loop of old sound.
+            if (t + f < d->written && t + f + RING_FRAMES >= d->written)
+                memcpy(&buf[(size_t)f * ch], &d->ring[(size_t)idx * ch], ch * sizeof(Float32));
+            else
+                memset(&buf[(size_t)f * ch], 0, ch * sizeof(Float32));
         }
     } else if (op == kAudioServerPlugInIOOperationWriteMix) {
         UInt64 t = (UInt64)ci->mOutputTime.mSampleTime;
+        if (t > d->written) {   // the writer skipped ahead: clear what it skipped
+            UInt64 gap = t - d->written; if (gap > RING_FRAMES) gap = RING_FRAMES;
+            for (UInt64 g = t - gap; g < t; g++) memset(&d->ring[(size_t)(g % RING_FRAMES) * ch], 0, ch * sizeof(Float32));
+        }
         for (UInt32 f = 0; f < frames; f++) {
             UInt32 idx = (UInt32)((t + f) % RING_FRAMES);
             memcpy(&d->ring[(size_t)idx * ch], &buf[(size_t)f * ch], ch * sizeof(Float32));
         }
+        d->written = t + frames;
     }
     return 0;
 }

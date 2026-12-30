@@ -15,4 +15,6 @@ uint32_t cring_write(CRing *r, const float *interleaved, uint32_t frames);
 uint32_t cring_read(CRing *r, float *interleaved, uint32_t frames);
 uint32_t cring_channels(const CRing *r);
 
+#include "CPlayer.h"
+
 #endif

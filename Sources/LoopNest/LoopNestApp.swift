@@ -71,10 +71,11 @@ struct RootView: View {
     @LState private var sceneName = ""
     @LState private var askScene = false
 
-    private let pages: [(ViewMode, String, String)] = [
-        (.console, "slider.vertical.3", "Console"), (.classic, "list.bullet", "Classic"),
-        (.routing, "point.3.connected.trianglepath.dotted", "Routing"), (.stream, "dot.radiowaves.left.and.right", "Stream"), (.board, "square.grid.3x3.fill", "Soundboard"), (.fx, "wand.and.stars", "FX"),
-        (.decks, "opticaldisc", "Decks"), (.record, "record.circle", "Record"), (.health, "waveform.path.ecg", "Health")]
+    private let pages: [(mode: ViewMode, icon: String, name: String, key: Character)] = [
+        (.desk, "cable.connector", "Desk", "0"),
+        (.console, "slider.vertical.3", "Console", "1"), (.classic, "list.bullet", "Classic", "2"),
+        (.routing, "point.3.connected.trianglepath.dotted", "Routing", "3"), (.stream, "dot.radiowaves.left.and.right", "Stream", "4"), (.board, "square.grid.3x3.fill", "Soundboard", "5"), (.fx, "wand.and.stars", "FX", "6"),
+        (.decks, "opticaldisc", "Decks", "7"), (.record, "record.circle", "Record", "8"), (.health, "waveform.path.ecg", "Health", "9")]
 
     var body: some View {
         HStack(spacing: 0) {
@@ -87,6 +88,7 @@ struct RootView: View {
                 CrashBanner()
                 Group {
                     switch app.viewMode {
+                    case .desk: DeskView()
                     case .console, .classic: MixerView()
                     case .routing: RoutingView()
                     case .stream: StreamView()
@@ -102,6 +104,7 @@ struct RootView: View {
         }
         .background(Theme.bg)
         .background(shortcuts)
+        .background(echoQuestion)
         .alert("Save scene", isPresented: $askScene) {
             TextField("Name", text: $sceneName)
             Button("Save") { if !sceneName.isEmpty { app.saveScene(named: sceneName) }; sceneName = "" }
@@ -111,39 +114,50 @@ struct RootView: View {
 
     private func go(_ m: ViewMode) { app.viewMode = m; app.saveViewMode() }
 
+    private var echoQuestion: some View {
+        Color.clear.alert("Send \(app.echoAsk?.displayName ?? "this call app") into the meeting?",
+                          isPresented: Binding(get: { app.echoAsk != nil }, set: { if !$0 { app.echoAsk = nil } }),
+                          presenting: app.echoAsk) { s in
+            Button("Keep it out", role: .cancel) {}
+            Button("Send anyway", role: .destructive) { app.setRoute(s, to: .meeting, on: true) }
+        } message: { _ in
+            Text("This is a call app. The people on the call would hear themselves echoed back.")
+        }
+    }
+
     private var sidebar: some View {
-        VStack(spacing: 6) {
-            LogoMark(size: 38).padding(.top, 14).padding(.bottom, 8)
-            ForEach(Array(pages.enumerated()), id: \.offset) { i, p in
-                let sel = app.viewMode == p.0
-                Button { go(p.0) } label: {
+        VStack(spacing: 2) {
+            LogoMark(size: 34).padding(.top, 10).padding(.bottom, 4)
+            ForEach(pages, id: \.mode) { p in
+                let sel = app.viewMode == p.mode
+                Button { go(p.mode) } label: {
                     VStack(spacing: 3) {
-                        Image(systemName: p.1).font(.system(size: 18))
-                        Text(p.2).font(.system(size: 10, weight: .semibold))
+                        Image(systemName: p.icon).font(.system(size: 16))
+                        Text(p.name).font(.system(size: 10, weight: .semibold))
                     }
-                    .frame(width: 70, height: 52)
+                    .frame(width: 70, height: 46)
                     .foregroundColor(sel ? .white : Theme.dim)
                     .background(RoundedRectangle(cornerRadius: 10).fill(sel ? Theme.purple : Color.clear))
                     .contentShape(Rectangle())
-                }.buttonStyle(.plain).help("\(p.2)  (\u{2318}\(i + 1))")
+                }.buttonStyle(.plain).help("\(p.name)  (\u{2318}\(p.key))")
             }
             Spacer()
             SettingsLink {
                 VStack(spacing: 3) {
                     Image(systemName: "gearshape").font(.system(size: 18))
                     Text("Settings").font(.system(size: 10, weight: .semibold))
-                }.frame(width: 70, height: 52).foregroundColor(Theme.dim).contentShape(Rectangle())
+                }.frame(width: 70, height: 46).foregroundColor(Theme.dim).contentShape(Rectangle())
             }.buttonStyle(.plain)
         }
-        .frame(width: 84).padding(.bottom, 10)
+        .frame(width: 84).padding(.bottom, 6)
         .background(Theme.panel)
     }
 
-    /// Cmd-1 ... Cmd-8 jump between pages.
+    /// Cmd-1 ... Cmd-9 jump between pages, Cmd-0 opens the Desk.
     private var shortcuts: some View {
         ZStack {
-            ForEach(Array(pages.enumerated()), id: \.offset) { i, p in
-                Button("") { go(p.0) }.keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: .command).opacity(0)
+            ForEach(pages, id: \.mode) { p in
+                Button("") { go(p.mode) }.keyboardShortcut(KeyEquivalent(p.key), modifiers: .command).opacity(0)
             }
         }.frame(width: 0, height: 0)
     }

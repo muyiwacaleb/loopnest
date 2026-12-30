@@ -139,11 +139,11 @@ final class ConvCore {
     }
 }
 
-/// Convolution reverb that sits beside the built-in reverb: the reverb send bus feeds a sink node, the sink runs the
+/// Convolution reverb that sits beside the built-in reverb: the reverb send bus feeds a tap, the tap runs the
 /// convolver and hands the result through a lock-free ring to a source node that feeds the reverb return.
 final class ConvReverb {
     let core = ConvCore()
-    private var sink: AVAudioSinkNode!
+    private var sink: PassTap!
     private var source: AVAudioSourceNode!
     private let ring: OpaquePointer
     private let active = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
@@ -170,19 +170,19 @@ final class ConvReverb {
         _ = cring_write(ring, inter, UInt32(ConvCore.B))
     }
 
-    func install(engine: AVAudioEngine, input: AVAudioNode, builtIn: AVAudioNode, output: AVAudioNode, format: AVAudioFormat) {
-        sink = AVAudioSinkNode { [unowned self] _, frames, abl in
+    func install(engine: AVAudioEngine, input: AVAudioNode, builtIn: AVAudioNode, output: AVAudioNode, silent: AVAudioMixerNode, format: AVAudioFormat) {
+        sink = PassTap { [unowned self] frames, abl in
             self.consume(Int(frames), abl)
-            return noErr
         }
         source = AVAudioSourceNode(format: format) { [unowned self] _, _, frames, abl in
             self.produce(Int(frames), abl)
             return noErr
         }
-        engine.attach(sink); engine.attach(source)
+        engine.attach(sink.node); engine.attach(source)
         engine.connect(input, to: [AVAudioConnectionPoint(node: builtIn, bus: 0),
-                                   AVAudioConnectionPoint(node: sink, bus: 0)], fromBus: 0, format: format)
+                                   AVAudioConnectionPoint(node: sink.node, bus: 0)], fromBus: 0, format: format)
         engine.connect(source, to: output, format: format)
+        engine.connect(sink.node, to: silent, fromBus: 0, toBus: silent.nextAvailableInputBus, format: format)
     }
 
     func setActive(_ on: Bool) { active.pointee = on }
